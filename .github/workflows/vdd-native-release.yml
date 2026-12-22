@@ -18,6 +18,10 @@ on:
       version:
         description: "Version to release (MAJOR.MINOR.PATCH[-pre]); the source tag is v<version>"
         required: true
+      dry_run:
+        description: "Build only: keep the installer as a 1-day artifact, publish nothing"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -118,7 +122,18 @@ jobs:
           python tools/make_update_manifest.py "$VERSION" "dist/VDD-Setup-$VERSION.exe" dist/native-win.yml
           cat dist/native-win.yml
 
+      - name: Keep the installer (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2, pinned
+        with:
+          name: VDD-Setup-${{ steps.version.outputs.value }}-dry-run
+          path: |
+            dist/VDD-Setup-*.exe
+            dist/native-win.yml
+          retention-days: 1
+
       - name: Publish native-v<version> (never Latest)
+        if: ${{ !inputs.dry_run }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
