@@ -1,0 +1,142 @@
+name: VDD native release
+
+# Builds the native VDD Windows installer from the private ToolPanel-native
+# source and publishes it here as `native-v<version>` (Actions minutes are
+# free in this public repository). Canonical copy:
+# ToolPanel-native/packaging/github/vdd-native-release.yml.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   NATIVE_SOURCE_TOKEN            read-only token for droogie03/ToolPanel-native
+#   TOOLPANEL_DEFAULT_TMDB_API_KEY built-in TMDb key (optional)
+#
+# The release is never "Latest": the Electron app follows only the Latest
+# release of this repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (MAJOR.MINOR.PATCH[-pre]); the source tag is v<version>"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vdd-native-release
+  cancel-in-progress: false
+
+jobs:
+  installer:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          value="$INPUT_VERSION"
+          if ! [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version '$value' is not MAJOR.MINOR.PATCH[-pre]"
+            exit 1
+          fi
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the native source (tag v<version>)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 family, pinned
+        with:
+          repository: droogie03/ToolPanel-native
+          ref: v${{ steps.version.outputs.value }}
+          token: ${{ secrets.NATIVE_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Cache the pinned Windows player SDK installer
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4, pinned
+        with:
+          path: ${{ runner.temp }}/gst-sdk-cache
+          key: gstreamer-msvc-1.28.8-e4c41ee6
+
+      - name: Install pinned Windows player development SDK
+        shell: pwsh
+        env:
+          GST_SDK_CACHE: ${{ runner.temp }}/gst-sdk-cache
+        run: ./tools/install_gstreamer_windows.ps1
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install 1.99.1 --profile minimal
+
+      - name: Fetch pinned runtimes (aria2c, ffmpeg, yt-dlp)
+        shell: bash
+        run: python tools/fetch_runtimes_windows.py --out .local/runtimes/windows-x64
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          TOOLPANEL_DEFAULT_TMDB_API_KEY: ${{ secrets.TOOLPANEL_DEFAULT_TMDB_API_KEY }}
+          TOOLPANEL_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 build --release --locked -p native-shell-prototype -p local-runtime --bin native-shell-prototype --bin toolpanel-askpass
+          cargo +1.99.1 build --release --locked -p extension-runtime --bin extension-worker
+          cargo +1.99.1 build --release --locked -p native-shell-prototype --features confined-sdk --bin native-shell-prototype
+          cargo +1.99.1 build --release --locked -p aria2-engine --features confined-sdk --bin confined-sdk-worker
+          cargo +1.99.1 build --release --locked -p native-player --features gst-sdk --bin native-media-worker
+
+      - name: Package
+        shell: pwsh
+        run: python tools/package_windows.py --out dist/VDD --gstreamer "$env:GSTREAMER_1_0_ROOT_MSVC_X86_64"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\dist\VDD" "/DOutputDir=$PWD\dist" packaging\windows\toolpanel.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC exit $LASTEXITCODE" }
+          Get-FileHash dist\VDD-Setup-*.exe -Algorithm SHA256 | Format-List
+
+      - name: Update manifest (native-win.yml)
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          python tools/make_update_manifest.py "$VERSION" "dist/VDD-Setup-$VERSION.exe" dist/native-win.yml
+          cat dist/native-win.yml
+
+      - name: Publish native-v<version> (never Latest)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          tag="native-v$VERSION"
+          pre=()
+          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$tag" "dist/VDD-Setup-$VERSION.exe" dist/native-win.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "VDD (native) $VERSION" \
+            --notes-file packaging/windows/RELEASE_NOTES.md \
+            "${pre[@]}" \
+            --latest=false
+          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isLatest -q '.[] | select(.isLatest) | .tagName')
+          echo "Latest release: $latest"
+          case "$latest" in
+            native-v*) echo "::error::$latest became Latest (it would break the Electron app's updates)."; exit 1 ;;
+          esac
