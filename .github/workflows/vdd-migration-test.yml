@@ -47,7 +47,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC exit $LASTEXITCODE" }
 
       - name: Fake Electron VDD install
-        shell: pwsh
+        shell: powershell # Windows PowerShell 5.1 (Add-Type can build an exe)
         run: |
           $src = @'
           using System; using System.IO; using System.Diagnostics;
