@@ -1,0 +1,125 @@
+name: VDD migration test
+
+# [migrate] End-to-end test of the native installer's /MIGRATE=1 switch (run
+# by the Electron VDD 4.6+ "Get the new VDD") on a throwaway Windows runner:
+# a fake Electron VDD install (its real uninstall key, a stand-in silent
+# uninstaller) is removed, the desktop shortcut points to the native app, and
+# an uninstaller outside %LOCALAPPDATA%\Programs is never run. Nothing is
+# published. Canonical copy: ToolPanel-native/packaging/github/.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "ToolPanel-native branch, tag or commit to test"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout the native source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 family, pinned
+        with:
+          repository: droogie03/ToolPanel-native
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.NATIVE_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build a test installer (stand-in app)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\VDD | Out-Null
+          Copy-Item "$env:SystemRoot\System32\whoami.exe" dist\VDD\VDD.exe
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DAppVersion=9.9.9" "/DSourceDir=$PWD\dist\VDD" "/DOutputDir=$PWD\dist" packaging\windows\toolpanel.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC exit $LASTEXITCODE" }
+
+      - name: Fake Electron VDD install
+        shell: pwsh
+        run: |
+          $src = @'
+          using System; using System.IO; using System.Diagnostics;
+          class U { static void Main(string[] a) {
+            string self = Process.GetCurrentProcess().MainModule.FileName;
+            string dir = Path.GetDirectoryName(self);
+            File.WriteAllText(Path.Combine(Environment.GetEnvironmentVariable("TEMP"), "uninstall-ran-" + Path.GetFileName(dir) + ".txt"), string.Join(" ", a));
+            try { File.Delete(Path.Combine(dir, "VDD.exe")); } catch {}
+            try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "VDD.lnk")); } catch {}
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\0dc70975-9029-5f9c-a5b8-93dc8a12d91b", false);
+            var p = new ProcessStartInfo("cmd.exe", "/c ping -n 3 127.0.0.1 >nul & del \"" + self + "\"");
+            p.WindowStyle = ProcessWindowStyle.Hidden; p.CreateNoWindow = true; Process.Start(p);
+          } }
+          '@
+          Add-Type -TypeDefinition $src -OutputAssembly "$env:RUNNER_TEMP\fake-uninstall.exe" -OutputType ConsoleApplication
+          $dir = "$env:LOCALAPPDATA\Programs\toolpanel"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "$env:SystemRoot\System32\whoami.exe" "$dir\VDD.exe"
+          Copy-Item "$env:RUNNER_TEMP\fake-uninstall.exe" "$dir\Uninstall VDD.exe"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\0dc70975-9029-5f9c-a5b8-93dc8a12d91b'
+          New-Item -Force $key | Out-Null
+          Set-ItemProperty $key DisplayName 'VDD'
+          Set-ItemProperty $key DisplayVersion '4.5.0'
+          Set-ItemProperty $key QuietUninstallString "`"$dir\Uninstall VDD.exe`" /currentuser /S"
+          $sh = New-Object -ComObject WScript.Shell
+          $lnk = $sh.CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\VDD.lnk")
+          $lnk.TargetPath = "$dir\VDD.exe"; $lnk.Save()
+
+      - name: Migrate
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\VDD-Setup-*.exe | Select-Object -First 1
+          $p = Start-Process $setup.FullName -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS="desktopicon"','/MIGRATE=1',"/LOG=$env:RUNNER_TEMP\migrate.log" -Wait -PassThru
+          "installer exit $($p.ExitCode)"
+          Get-Content "$env:RUNNER_TEMP\migrate.log" | Select-String 'migrate:'
+
+      - name: Check
+        shell: pwsh
+        run: |
+          $fail = @()
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\VDD\VDD.exe")) { $fail += 'native app not installed' }
+          if (Test-Path "$env:LOCALAPPDATA\Programs\toolpanel\VDD.exe") { $fail += 'Electron app still there' }
+          $ran = "$env:TEMP\uninstall-ran-toolpanel.txt"
+          if (-not (Test-Path $ran) -or (Get-Content $ran) -ne '/currentuser /S') { $fail += 'uninstaller not run with /currentuser /S' }
+          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\0dc70975-9029-5f9c-a5b8-93dc8a12d91b') { $fail += 'Electron uninstall entry left' }
+          $sh = New-Object -ComObject WScript.Shell
+          $lnk = "$([Environment]::GetFolderPath('Desktop'))\VDD.lnk"
+          if (-not (Test-Path $lnk)) { $fail += 'no desktop shortcut' }
+          elseif ($sh.CreateShortcut($lnk).TargetPath -ne "$env:LOCALAPPDATA\Programs\VDD\VDD.exe") { $fail += "shortcut points to $($sh.CreateShortcut($lnk).TargetPath)" }
+          if ($fail) { $fail | ForEach-Object { "::error::$_" }; exit 1 }
+          'migration OK'
+
+      - name: An uninstaller outside Programs is never run
+        shell: pwsh
+        run: |
+          $evil = "$env:RUNNER_TEMP\elsewhere"
+          New-Item -ItemType Directory -Force $evil | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\fake-uninstall.exe" "$evil\Uninstall VDD.exe"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\0dc70975-9029-5f9c-a5b8-93dc8a12d91b'
+          New-Item -Force $key | Out-Null
+          Set-ItemProperty $key DisplayName 'VDD'
+          Set-ItemProperty $key QuietUninstallString "`"$evil\Uninstall VDD.exe`" /currentuser /S"
+          $setup = Get-ChildItem dist\VDD-Setup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/MIGRATE=1',"/LOG=$env:RUNNER_TEMP\migrate2.log" -Wait
+          Get-Content "$env:RUNNER_TEMP\migrate2.log" | Select-String 'migrate:'
+          if (Test-Path "$env:TEMP\uninstall-ran-elsewhere.txt") { '::error::ran an uninstaller outside Programs'; exit 1 }
+          'refused as expected'
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2, pinned
+        with:
+          name: migration-logs
+          path: ${{ runner.temp }}/migrate*.log
+          retention-days: 3
