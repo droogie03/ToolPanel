@@ -80,7 +80,7 @@ jobs:
         shell: pwsh
         run: |
           $setup = Get-ChildItem dist\VDD-Setup-*.exe | Select-Object -First 1
-          $p = Start-Process $setup.FullName -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS="desktopicon"','/MIGRATE=1',"/LOG=$env:RUNNER_TEMP\migrate.log" -Wait -PassThru
+          $p = Start-Process $setup.FullName -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS="desktopicon"','/MIGRATE=1','/RELAUNCH=1',"/LOG=$env:RUNNER_TEMP\migrate.log" -Wait -PassThru
           "installer exit $($p.ExitCode)"
           Get-Content "$env:RUNNER_TEMP\migrate.log" | Select-String 'migrate:'
 
@@ -97,6 +97,8 @@ jobs:
           $lnk = "$([Environment]::GetFolderPath('Desktop'))\VDD.lnk"
           if (-not (Test-Path $lnk)) { $fail += 'no desktop shortcut' }
           elseif ($sh.CreateShortcut($lnk).TargetPath -ne "$env:LOCALAPPDATA\Programs\VDD\VDD.exe") { $fail += "shortcut points to $($sh.CreateShortcut($lnk).TargetPath)" }
+          # The stand-in app (whoami.exe) was opened after the removal only.
+          if (-not (Select-String -Path "$env:RUNNER_TEMP\migrate.log" -Pattern 'migrate: Electron VDD removed: 1' -Quiet)) { $fail += 'removal not confirmed' }
           if ($fail) { $fail | ForEach-Object { "::error::$_" }; exit 1 }
           'migration OK'
 
@@ -114,6 +116,10 @@ jobs:
           Start-Process $setup.FullName -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/MIGRATE=1',"/LOG=$env:RUNNER_TEMP\migrate2.log" -Wait
           Get-Content "$env:RUNNER_TEMP\migrate2.log" | Select-String 'migrate:'
           if (Test-Path "$env:TEMP\uninstall-ran-elsewhere.txt") { '::error::ran an uninstaller outside Programs'; exit 1 }
+          # A '..' path that resolves outside Programs is refused too.
+          Set-ItemProperty $key QuietUninstallString "`"$env:LOCALAPPDATA\Programs\..\..\..\..\$([IO.Path]::GetFileName($env:RUNNER_TEMP))\elsewhere\Uninstall VDD.exe`" /currentuser /S"
+          Start-Process $setup.FullName -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/MIGRATE=1' -Wait
+          if (Test-Path "$env:TEMP\uninstall-ran-elsewhere.txt") { '::error::followed a .. path'; exit 1 }
           'refused as expected'
 
       - name: Logs
