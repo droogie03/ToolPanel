@@ -124,9 +124,12 @@ jobs:
           ./tools/build_installer_windows.ps1 -Version $env:VERSION -SourceDir "$PWD\dist\VDD" -OutputDir "$PWD\dist"
           Get-FileHash dist\VDD-Setup-*.exe -Algorithm SHA256 | Format-List
 
-      - name: Test Windows startup diagnostics
+      - name: Test Windows startup diagnostics and renderer policy
         shell: bash
-        run: cargo +1.99.1 test --locked -p native-shell-prototype --bin native-shell-prototype startup_diagnostics
+        run: |
+          set -euo pipefail
+          cargo +1.99.1 test --locked -p native-shell-prototype --bin native-shell-prototype startup_diagnostics
+          cargo +1.99.1 test --locked -p native-shell-prototype --bin native-shell-prototype desktop_renderer
 
       - name: Verify installed desktop launch (disposable profile)
         shell: pwsh
