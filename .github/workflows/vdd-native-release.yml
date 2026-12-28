@@ -22,6 +22,10 @@ on:
         description: "Build only: keep the installer as a 1-day artifact, publish nothing"
         type: boolean
         default: false
+      source_ref:
+        description: "Dry run only: native source commit/ref to verify before creating its version tag"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -43,19 +47,25 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           value="$INPUT_VERSION"
           if ! [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::version '$value' is not MAJOR.MINOR.PATCH[-pre]"
             exit 1
           fi
+          if [ -n "$SOURCE_REF" ] && [ "$DRY_RUN" != true ]; then
+            echo "::error::source_ref is only permitted for a dry run"
+            exit 1
+          fi
           echo "value=$value" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout the native source (tag v<version>)
+      - name: Checkout the native source (tag v<version>, or explicit dry-run ref)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 family, pinned
         with:
           repository: droogie03/ToolPanel-native
-          ref: v${{ steps.version.outputs.value }}
+          ref: ${{ inputs.source_ref || format('v{0}', steps.version.outputs.value) }}
           token: ${{ secrets.NATIVE_SOURCE_TOKEN }}
           persist-credentials: false
 
@@ -108,10 +118,21 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\dist\VDD" "/DOutputDir=$PWD\dist" packaging\windows\toolpanel.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC exit $LASTEXITCODE" }
+          python -m unittest tools/test_installer_windows.py
+          if ($LASTEXITCODE -ne 0) { throw 'Installer contract tests failed' }
+          ./tools/test_vcredist_windows.ps1
+          ./tools/build_installer_windows.ps1 -Version $env:VERSION -SourceDir "$PWD\dist\VDD" -OutputDir "$PWD\dist"
           Get-FileHash dist\VDD-Setup-*.exe -Algorithm SHA256 | Format-List
+
+      - name: Test Windows startup diagnostics
+        shell: bash
+        run: cargo +1.99.1 test --locked -p native-shell-prototype --bin native-shell-prototype startup_diagnostics
+
+      - name: Verify installed desktop launch (disposable profile)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: ./tools/smoke_installer_windows.ps1 -Installer "dist/VDD-Setup-$env:VERSION.exe"
 
       - name: Update manifest (native-win.yml)
         shell: bash
